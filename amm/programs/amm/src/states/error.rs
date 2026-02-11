@@ -10,4 +10,6 @@ pub enum AMMError {
     InvalidQuantity,
     #[msg("Invalid Liquidity specified")]
     InvalidLiquidity,
+    #[msg("Insufficient initial liquidity - must exceed minimum")]
+    InsufficientInitialLiquidity,
 }
