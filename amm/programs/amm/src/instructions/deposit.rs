@@ -3,6 +3,10 @@ use anchor_spl::token::{mint_to, transfer, Mint, MintTo, Token, TokenAccount, Tr
 
 use crate::states::{AMMError, AMM};
 
+/// Minimum liquidity locked forever on first deposit to prevent inflation attacks.
+/// Similar to Uniswap V2's MINIMUM_LIQUIDITY = 1000.
+pub const MINIMUM_LIQUIDITY: u64 = 1_000;
+
 #[derive(Accounts)]
 pub struct Deposit<'info> {
     #[account(
@@ -87,15 +91,27 @@ impl<'info> Deposit<'info> {
         if amm.lp_supply == 0 {
             // sqrt mean of token deposits
             // first LP sets constant product
-            // LP[minted] = Sqrt(qA X qB)
-
-            // Example
-            // Deposit - 100 A and 400 B
-            // LP[minted] = Sqrt(100 X 400) = 200
-            // First LP gets 200 tokens
+            // LP[minted] = Sqrt(qA X qB) - MINIMUM_LIQUIDITY
+            //
+            // MINIMUM_LIQUIDITY is permanently locked (never redeemable) to prevent
+            // the first-depositor inflation attack where an attacker:
+            // 1. Deposits tiny amounts (e.g., 1 wei of each token) → gets 1 LP token
+            // 2. Donates large amounts directly to reserves
+            // 3. Subsequent depositors' LP calculations round down to 0
+            // 4. Attacker redeems their 1 LP token for all reserves
+            //
+            // By locking MINIMUM_LIQUIDITY, the cost of this attack becomes prohibitive.
 
             let value = (quantity_a as u128) * (quantity_b as u128);
-            tokens_to_issue = binary_search_sqrt(value);
+            let total_lp = binary_search_sqrt(value);
+
+            require!(
+                total_lp > MINIMUM_LIQUIDITY,
+                AMMError::InsufficientInitialLiquidity
+            );
+
+            // Lock MINIMUM_LIQUIDITY permanently (it stays in lp_supply but is never held by anyone)
+            tokens_to_issue = total_lp - MINIMUM_LIQUIDITY;
         } else {
             require!(
                 (quantity_a * self.reserve_b.amount == quantity_b * self.reserve_a.amount),
@@ -172,7 +188,12 @@ impl<'info> Deposit<'info> {
         mint_to(mint_lp_token_ctx, tokens_to_issue)?;
 
         let mut amm = self.amm.load_mut()?;
-        amm.lp_supply += tokens_to_issue;
+        if amm.lp_supply == 0 {
+            // First deposit: account for both issued tokens AND permanently locked minimum liquidity
+            amm.lp_supply = tokens_to_issue + MINIMUM_LIQUIDITY;
+        } else {
+            amm.lp_supply += tokens_to_issue;
+        }
 
         Ok(())
     }

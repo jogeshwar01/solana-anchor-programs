@@ -63,7 +63,11 @@ impl<'info> Swap<'info> {
     pub fn swap(&mut self, quantity: u64, is_a: bool, bumps: &SwapBumps) -> Result<()> {
         require!(quantity > 0, AMMError::InvalidQuantity);
 
-        let (from_reserve, to_reserve, from_token_account, to_token_account) = if is_a {
+        // input_reserve: reserve of the token being sent IN by the user
+        // output_reserve: reserve of the token being sent OUT to the user
+        // user_input_account: user's token account for the input token
+        // user_output_account: user's token account for the output token
+        let (input_reserve, output_reserve, user_input_account, user_output_account) = if is_a {
             (
                 &self.reserve_a,
                 &self.reserve_b,
@@ -82,31 +86,27 @@ impl<'info> Swap<'info> {
         // CONSTANT PRODUCT AMM
         // xy = k
         // (x + dx)(y - dy) = k
-        // y - dy = k / (x + dx)
-        // y - k/(x + dx) = dy
-        // y - xy(x + dx) = dy
-        // (yx + ydx - xy)/(x + dx) = dy
-        // ydx /(x + dx) = dy
-
-        // here,
-        // dx = quantity
-        // dy = other token quantity
-        // x = to_reserve_amount
-        // y = from_reserve_amount
-
+        // dy = y * dx / (x + dx)
+        //
+        // x = input_reserve (reserveIn)
+        // y = output_reserve (reserveOut)
+        // dx = quantity (amountIn)
+        // dy = amount_out
+        //
         // amountOut = (reserveOut * amountIn) / (reserveIn + amountIn)
 
-        let other_token_quantity = from_reserve
+        let amount_out = output_reserve
             .amount
             .checked_mul(quantity)
-            .and_then(|p| p.checked_div(to_reserve.amount.checked_add(quantity)?))
+            .and_then(|p| p.checked_div(input_reserve.amount.checked_add(quantity)?))
             .ok_or(AMMError::ArithmeticOverflow)?;
 
+        // Transfer input tokens from user to the correct input reserve
         let transfer_to_reserve = CpiContext::new(
             self.token_program.to_account_info(),
             Transfer {
-                from: from_token_account.to_account_info(),
-                to: to_reserve.to_account_info(),
+                from: user_input_account.to_account_info(),
+                to: input_reserve.to_account_info(),
                 authority: self.signer.to_account_info(),
             },
         );
@@ -125,17 +125,18 @@ impl<'info> Swap<'info> {
 
         let signer_seeds = &[&seeds[..]];
 
+        // Transfer output tokens from the correct output reserve to user
         let transfer_to_user = CpiContext::new_with_signer(
             self.token_program.to_account_info(),
             Transfer {
-                from: from_reserve.to_account_info(),
-                to: to_token_account.to_account_info(),
+                from: output_reserve.to_account_info(),
+                to: user_output_account.to_account_info(),
                 authority: self.pool_authority.to_account_info(),
             },
             signer_seeds,
         );
 
-        transfer(transfer_to_user, other_token_quantity)?;
+        transfer(transfer_to_user, amount_out)?;
 
         Ok(())
     }
